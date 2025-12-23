@@ -1,23 +1,49 @@
-From ab78e489fe98c5200daabeadbd517ece3f99b2bb Mon Sep 17 00:00:00 2001
 From: Brent Graveland <brent@graveland.net>
-Date: Thu, 20 Nov 2025 15:17:47 +0100
-Subject: [PATCH] Fix ublk uring usage due to SQE32 vs 128
+Date: Tue, 23 Dec 2025 09:02:24 +0600
+Subject: [PATCH] Fix ublk uring usage for SQE128 and CQE32
 
 When IORING_SETUP_SQE128 is set, the kernel uses 128-byte spacing
 instead of 64, and with IORING_SETUP_CQE32 it uses 32-byte CQE
 spacing instead of 16 bytes.
 
+This requires:
+1. Shift-based indexing for SQE and CQE access
+2. Doubled mmap size for SQEs when SQE128 is set
+3. Doubled slice lengths to accommodate shifted indices
+
 This was causing problems when attempting to use zig for a linux ublk
 server.
 ---
- lib/std/os/linux/IoUring.zig | 31 +++++++++++++++++++++++++++++--
- 1 file changed, 29 insertions(+), 2 deletions(-)
+ lib/std/os/linux/IoUring.zig | 51 +++++++++++++++++++++++++-----------
+ 1 file changed, 36 insertions(+), 15 deletions(-)
 
 diff --git a/lib/std/os/linux/IoUring.zig b/lib/std/os/linux/IoUring.zig
 index f5f68a0ebe..40a6ac55ae 100644
 --- a/lib/std/os/linux/IoUring.zig
 +++ b/lib/std/os/linux/IoUring.zig
-@@ -139,7 +139,8 @@ pub fn get_sqe(self: *IoUring) !*linux.io_uring_sqe {
+@@ -98,7 +98,9 @@ pub fn init_params(entries: u16, p: *linux.io_uring_params) !IoUring {
+     // Allow flags.* to be non-zero, since the kernel may set IORING_SQ_NEED_WAKEUP at any time.
+     assert(sq.dropped.* == 0);
+     assert(sq.array.len == p.sq_entries);
+-    assert(sq.sqes.len == p.sq_entries);
++    // With SQE128, sqes slice is 2x to accommodate shifted indexing
++    const expected_sqes_len: u32 = if (sq.sqe_shift == 1) p.sq_entries * 2 else p.sq_entries;
++    assert(sq.sqes.len == expected_sqes_len);
+     assert(sq.sqe_head == 0);
+     assert(sq.sqe_tail == 0);
+ 
+@@ -106,7 +108,9 @@ pub fn init_params(entries: u16, p: *linux.io_uring_params) !IoUring {
+     assert(cq.tail.* == 0);
+     assert(cq.mask == p.cq_entries - 1);
+     assert(cq.overflow.* == 0);
+-    assert(cq.cqes.len == p.cq_entries);
++    // With CQE32, cqes slice is 2x to accommodate shifted indexing
++    const expected_cqes_len: u32 = if (cq.cqe_shift == 1) p.cq_entries * 2 else p.cq_entries;
++    assert(cq.cqes.len == expected_cqes_len);
+ 
+     return IoUring{
+         .fd = fd,
+@@ -139,7 +143,8 @@ pub fn get_sqe(self: *IoUring) !*linux.io_uring_sqe {
      // We must therefore use wrapping addition and subtraction to avoid a runtime crash.
      const next = self.sq.sqe_tail +% 1;
      if (next -% head > self.sq.sqes.len) return error.SubmissionQueueFull;
@@ -27,22 +53,28 @@ index f5f68a0ebe..40a6ac55ae 100644
      self.sq.sqe_tail = next;
      return sqe;
  }
-@@ -284,6 +285,14 @@ fn copy_cqes_ready(self: *IoUring, cqes: []linux.io_uring_cqe) u32 {
+@@ -284,14 +289,12 @@ fn copy_cqes_ready(self: *IoUring, cqes: []linux.io_uring_cqe) u32 {
      const count = @min(cqes.len, ready);
      const head = self.cq.head.* & self.cq.mask;
  
+-    // before wrapping
+-    const n = @min(self.cq.cqes.len - head, count);
+-    @memcpy(cqes[0..n], self.cq.cqes[head..][0..n]);
+-
+-    if (count > n) {
+-        // wrap self.cq.cqes
+-        const w = count - n;
+-        @memcpy(cqes[n..][0..w], self.cq.cqes[0..w]);
 +    // Copy CQEs using shift-based indexing to match liburing
 +    // When CQE32 is enabled, shift=1 doubles the index: cqes[(head & mask) << shift]
 +    for (0..count) |i| {
 +        const cqe_index = (head + @as(u32, @intCast(i))) & self.cq.mask;
 +        const array_index = cqe_index << self.cq.cqe_shift;
 +        cqes[i] = self.cq.cqes[array_index];
-+    }
-+
-     // before wrapping
-     const n = @min(self.cq.cqes.len - head, count);
-     @memcpy(cqes[0..n], self.cq.cqes[head..][0..n]);
-@@ -1512,6 +1521,7 @@ pub const SubmissionQueue = struct {
+     }
+ 
+     self.cq_advance(count);
+@@ -1512,6 +1515,7 @@ pub const SubmissionQueue = struct {
      // This allows us to amortize the cost of the @atomicStore to `tail` across multiple SQEs.
      sqe_head: u32 = 0,
      sqe_tail: u32 = 0,
@@ -50,7 +82,7 @@ index f5f68a0ebe..40a6ac55ae 100644
  
      pub fn init(fd: linux.fd_t, p: linux.io_uring_params) !SubmissionQueue {
          assert(fd >= 0);
-@@ -1533,7 +1543,12 @@ pub const SubmissionQueue = struct {
+@@ -1533,7 +1537,12 @@ pub const SubmissionQueue = struct {
  
          // The motivation for the `sqes` and `array` indirection is to make it possible for the
          // application to preallocate static linux.io_uring_sqe entries and then replay them when needed.
@@ -64,26 +96,36 @@ index f5f68a0ebe..40a6ac55ae 100644
          const mmap_sqes = try posix.mmap(
              null,
              size_sqes,
-@@ -1545,6 +1560,10 @@ pub const SubmissionQueue = struct {
+@@ -1545,11 +1554,16 @@ pub const SubmissionQueue = struct {
          errdefer posix.munmap(mmap_sqes);
          assert(mmap_sqes.len == size_sqes);
  
 +        // Determine SQE shift: 1 if SQE128 is set (doubles array index for 128-byte stride)
-+        // Matches liburing: sqe = &sqes[(sqe_tail & mask) << shift]
 +        const sqe_shift: u1 = if ((p.flags & linux.IORING_SETUP_SQE128) != 0) 1 else 0;
 +
          const array: [*]u32 = @ptrCast(@alignCast(&mmap[p.sq_off.array]));
          const sqes: [*]linux.io_uring_sqe = @ptrCast(@alignCast(&mmap_sqes[0]));
          // We expect the kernel copies p.sq_entries to the u32 pointed to by p.sq_off.ring_entries,
-@@ -1560,6 +1579,7 @@ pub const SubmissionQueue = struct {
-             .sqes = sqes[0..p.sq_entries],
+         // see https://github.com/torvalds/linux/blob/v5.8/fs/io_uring.c#L7843-L7844.
+         assert(p.sq_entries == @as(*u32, @ptrCast(@alignCast(&mmap[p.sq_off.ring_entries]))).*);
++        // With SQE128, the slice needs 2x entries to accommodate shifted indexing
++        const sqes_len: u32 = if (sqe_shift == 1) p.sq_entries * 2 else p.sq_entries;
+         return SubmissionQueue{
+             .head = @ptrCast(@alignCast(&mmap[p.sq_off.head])),
+             .tail = @ptrCast(@alignCast(&mmap[p.sq_off.tail])),
+@@ -1557,9 +1571,10 @@ pub const SubmissionQueue = struct {
+             .flags = @ptrCast(@alignCast(&mmap[p.sq_off.flags])),
+             .dropped = @ptrCast(@alignCast(&mmap[p.sq_off.dropped])),
+             .array = array[0..p.sq_entries],
+-            .sqes = sqes[0..p.sq_entries],
++            .sqes = sqes[0..sqes_len],
              .mmap = mmap,
              .mmap_sqes = mmap_sqes,
 +            .sqe_shift = sqe_shift,
          };
      }
  
-@@ -1575,6 +1595,7 @@ pub const CompletionQueue = struct {
+@@ -1575,6 +1590,7 @@ pub const CompletionQueue = struct {
      mask: u32,
      overflow: *u32,
      cqes: []linux.io_uring_cqe,
@@ -91,25 +133,26 @@ index f5f68a0ebe..40a6ac55ae 100644
  
      pub fn init(fd: linux.fd_t, p: linux.io_uring_params, sq: SubmissionQueue) !CompletionQueue {
          assert(fd >= 0);
-@@ -1582,12 +1603,18 @@ pub const CompletionQueue = struct {
+@@ -1582,12 +1598,19 @@ pub const CompletionQueue = struct {
          const mmap = sq.mmap;
          const cqes: [*]linux.io_uring_cqe = @ptrCast(@alignCast(&mmap[p.cq_off.cqes]));
          assert(p.cq_entries == @as(*u32, @ptrCast(@alignCast(&mmap[p.cq_off.ring_entries]))).*);
 +
 +        // Determine CQE shift: 1 if CQE32 flag is set (doubles array index for 32-byte stride)
-+        // Matches liburing's implementation: cqe = &cqes[(head & mask) << shift]
 +        const cqe_shift: u1 = if ((p.flags & linux.IORING_SETUP_CQE32) != 0) 1 else 0;
 +
++        // With CQE32, the slice needs 2x entries to accommodate shifted indexing
++        const cqes_len: u32 = if (cqe_shift == 1) p.cq_entries * 2 else p.cq_entries;
          return CompletionQueue{
              .head = @ptrCast(@alignCast(&mmap[p.cq_off.head])),
              .tail = @ptrCast(@alignCast(&mmap[p.cq_off.tail])),
              .mask = @as(*u32, @ptrCast(@alignCast(&mmap[p.cq_off.ring_mask]))).*,
              .overflow = @ptrCast(@alignCast(&mmap[p.cq_off.overflow])),
-             .cqes = cqes[0..p.cq_entries],
+-            .cqes = cqes[0..p.cq_entries],
++            .cqes = cqes[0..cqes_len],
 +            .cqe_shift = cqe_shift,
          };
      }
  
 -- 
 2.51.2
-

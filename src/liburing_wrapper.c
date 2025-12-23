@@ -1,4 +1,9 @@
 // Wrapper functions for liburing inline functions
+#define _GNU_SOURCE
+#include <signal.h>
+#include <fcntl.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <liburing.h>
 
 void ublk_io_uring_cqe_seen(struct io_uring *ring, struct io_uring_cqe *cqe) {

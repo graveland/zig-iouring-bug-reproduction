@@ -14,14 +14,14 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
             .imports = &.{
                 .{ .name = "build_options", .module = options_liburing.createModule() },
             },
         }),
     });
-    exe_liburing.linkLibC();
-    exe_liburing.linkSystemLibrary("uring");
-    exe_liburing.addCSourceFile(.{
+    exe_liburing.root_module.linkSystemLibrary("uring", .{});
+    exe_liburing.root_module.addCSourceFile(.{
         .file = b.path("src/liburing_wrapper.c"),
         .flags = &.{"-std=c11"},
     });
